@@ -33,6 +33,24 @@ Rampart eliminates monolithic, hardcoded SBOM readers in favor of decoupled, out
      - **VDR Vulnerabilities:** `domain.RawFinding` (when present in CycloneDX VDR).
    - Informational diagnostics and warnings are logged to `stderr`.
 
+### Component identity keys
+
+A `component` line may carry these optional keys (Rampart docs/54 W7, decision D160). A key is left out when the
+document gives no value (or SPDX's `NOASSERTION` / `NONE`): the reader never guesses, and the host stores nothing.
+The CPE is carried as written and is never used for matching.
+
+| Key | Type | CycloneDX (JSON, XML) | SPDX 2 (JSON, tag-value) | Syft |
+|---|---|---|---|---|
+| `cpe` | string | `cpe` | first `SECURITY` `cpe23Type` / `cpe22Type` external ref | first entry of `cpes` |
+| `supplier` | string | `supplier.name` | `supplier` without `Organization:` / `Person:` | — |
+| `authors` | string[] | legacy `author`, then `authors[].name` (else the e-mail) | `originator` without the prefix | — |
+| `publisher` | string | `publisher` | — | — |
+| `copyright` | string | `copyright` | `copyrightText` | — |
+| `component_type` | string | `type` | `primaryPackagePurpose` when CycloneDX has the same type (application, framework, library, container, operating-system, device, firmware, file) | — (Syft's package type is an ecosystem) |
+| `external_refs` | `[{type,url}]` | `externalReferences` with a URL | `homepage` (`website`), `downloadLocation` (`distribution`), other external refs whose locator is an http(s) URL | — |
+
+SPDX 3 documents carry none of these keys yet.
+
 ---
 
 ## Parsers Directory

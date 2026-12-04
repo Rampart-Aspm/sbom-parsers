@@ -87,6 +87,56 @@ type ComponentEvent struct {
 	Licenses []string          `json:"licenses,omitempty"`
 	Hashes   map[string]string `json:"hashes,omitempty"`
 	IsRoot   bool              `json:"is_root,omitempty"`
+	identity
+}
+
+// identity is who made a component and where it is described, as the document states it. A key the document does
+// not fill is left out of the line: the host stores nothing rather than a guess. The CPE is carried as written and
+// is never used for matching.
+type identity struct {
+	CPE          string        `json:"cpe,omitempty"`
+	Supplier     string        `json:"supplier,omitempty"`
+	Authors      []string      `json:"authors,omitempty"`
+	Publisher    string        `json:"publisher,omitempty"`
+	Copyright    string        `json:"copyright,omitempty"`
+	ExternalRefs []externalRef `json:"external_refs,omitempty"`
+}
+
+// externalRef is one external reference of a component (vcs, website, advisories, ...).
+type externalRef struct {
+	Type string `json:"type"`
+	URL  string `json:"url"`
+}
+
+// authorNames turns the authors of a component into names: the name, else the e-mail address. The legacy single
+// author string comes first.
+func authorNames(legacy string, names, emails []string) []string {
+	var out []string
+	if a := strings.TrimSpace(legacy); a != "" {
+		out = append(out, a)
+	}
+	for i := range names {
+		n := strings.TrimSpace(names[i])
+		if n == "" && i < len(emails) {
+			n = strings.TrimSpace(emails[i])
+		}
+		if n != "" {
+			out = append(out, n)
+		}
+	}
+	return out
+}
+
+func externalRefs(types, urls []string) []externalRef {
+	var out []externalRef
+	for i := range urls {
+		u := strings.TrimSpace(urls[i])
+		if u == "" {
+			continue
+		}
+		out = append(out, externalRef{Type: strings.TrimSpace(types[i]), URL: u})
+	}
+	return out
 }
 
 // EdgeEvent describes a dependency graph relationship.
@@ -99,15 +149,9 @@ type EdgeEvent struct {
 
 // raw structures for streaming unmarshal (JSON)
 type cdxMetadata struct {
-	Timestamp string `json:"timestamp"`
-	Tools     any    `json:"tools"`
-	Component *struct {
-		BOMRef  string `json:"bom-ref"`
-		Name    string `json:"name"`
-		Group   string `json:"group"`
-		Version string `json:"version"`
-		Purl    string `json:"purl"`
-	} `json:"component"`
+	Timestamp string        `json:"timestamp"`
+	Tools     any           `json:"tools"`
+	Component *cdxComponent `json:"component"`
 }
 
 type cdxComponent struct {
@@ -129,6 +173,21 @@ type cdxComponent struct {
 		Alg     string `json:"alg"`
 		Content string `json:"content"`
 	} `json:"hashes"`
+	CPE      string `json:"cpe"`
+	Supplier *struct {
+		Name string `json:"name"`
+	} `json:"supplier"`
+	Author  string `json:"author"` // before 1.6
+	Authors []struct {
+		Name  string `json:"name"`
+		Email string `json:"email"`
+	} `json:"authors"`
+	Publisher          string `json:"publisher"`
+	Copyright          string `json:"copyright"`
+	ExternalReferences []struct {
+		Type string `json:"type"`
+		URL  string `json:"url"`
+	} `json:"externalReferences"`
 	// Components nested in a component (an assembly, a bundled library) are components of the document like any other:
 	// a dependency can name one by its bom-ref.
 	Components []cdxComponent `json:"components"`
@@ -200,6 +259,21 @@ type cdxXMLComponent struct {
 	Scope    string          `xml:"scope"`
 	Licenses []cdxXMLLicense `xml:"licenses>license"`
 	Hashes   []cdxXMLHash    `xml:"hashes>hash"`
+	CPE      string          `xml:"cpe"`
+	Supplier struct {
+		Name string `xml:"name"`
+	} `xml:"supplier"`
+	Author  string `xml:"author"`
+	Authors []struct {
+		Name  string `xml:"name"`
+		Email string `xml:"email"`
+	} `xml:"authors>author"`
+	Publisher  string `xml:"publisher"`
+	Copyright  string `xml:"copyright"`
+	References []struct {
+		Type string `xml:"type,attr"`
+		URL  string `xml:"url"`
+	} `xml:"externalReferences>reference"`
 	// Nested components, as in JSON.
 	Components []cdxXMLComponent `xml:"components>component"`
 }
@@ -384,7 +458,9 @@ func parseCycloneDXXMLStream(r io.Reader, w io.Writer, opts Options) error {
 			Version:  c.Version,
 			Purl:     c.Purl,
 			PurlBase: purlBase,
+			CompType: c.Type,
 			IsRoot:   true,
+			identity: xmlIdentity(c),
 		})
 	}
 
@@ -459,6 +535,41 @@ func parseCycloneDXXMLStream(r io.Reader, w io.Writer, opts Options) error {
 	return nil
 }
 
+// jsonIdentity is the identity of a component in JSON.
+func jsonIdentity(c *cdxComponent) identity {
+	id := identity{CPE: strings.TrimSpace(c.CPE), Publisher: strings.TrimSpace(c.Publisher), Copyright: strings.TrimSpace(c.Copyright)}
+	if c.Supplier != nil {
+		id.Supplier = strings.TrimSpace(c.Supplier.Name)
+	}
+	names, emails := make([]string, len(c.Authors)), make([]string, len(c.Authors))
+	for i, a := range c.Authors {
+		names[i], emails[i] = a.Name, a.Email
+	}
+	id.Authors = authorNames(c.Author, names, emails)
+	types, urls := make([]string, len(c.ExternalReferences)), make([]string, len(c.ExternalReferences))
+	for i, r := range c.ExternalReferences {
+		types[i], urls[i] = r.Type, r.URL
+	}
+	id.ExternalRefs = externalRefs(types, urls)
+	return id
+}
+
+// xmlIdentity is the identity of a component in XML.
+func xmlIdentity(c *cdxXMLComponent) identity {
+	id := identity{CPE: strings.TrimSpace(c.CPE), Supplier: strings.TrimSpace(c.Supplier.Name), Publisher: strings.TrimSpace(c.Publisher), Copyright: strings.TrimSpace(c.Copyright)}
+	names, emails := make([]string, len(c.Authors)), make([]string, len(c.Authors))
+	for i, a := range c.Authors {
+		names[i], emails[i] = a.Name, a.Email
+	}
+	id.Authors = authorNames(c.Author, names, emails)
+	types, urls := make([]string, len(c.References)), make([]string, len(c.References))
+	for i, r := range c.References {
+		types[i], urls[i] = r.Type, r.URL
+	}
+	id.ExternalRefs = externalRefs(types, urls)
+	return id
+}
+
 // jsonComponentEvents is the component, then the components nested in it, in document order.
 func jsonComponentEvents(comp cdxComponent, rootRef string) []ComponentEvent {
 	ref := comp.BOMRef
@@ -491,7 +602,7 @@ func jsonComponentEvents(comp cdxComponent, rootRef string) []ComponentEvent {
 	}
 	out := []ComponentEvent{{
 		Type: EventComponent, Ref: ref, Name: comp.Name, Group: comp.Group, Version: comp.Version, Purl: comp.Purl, PurlBase: purlBase,
-		CompType: comp.Type, Scope: comp.Scope, Licenses: licenses, Hashes: hashes, IsRoot: ref == rootRef,
+		CompType: comp.Type, Scope: comp.Scope, Licenses: licenses, Hashes: hashes, IsRoot: ref == rootRef, identity: jsonIdentity(&comp),
 	}}
 	for _, sub := range comp.Components {
 		out = append(out, jsonComponentEvents(sub, rootRef)...)
@@ -528,7 +639,7 @@ func xmlComponentEvents(comp cdxXMLComponent, rootRef string) []ComponentEvent {
 	}
 	out := []ComponentEvent{{
 		Type: EventComponent, Ref: ref, Name: comp.Name, Group: comp.Group, Version: comp.Version, Purl: comp.Purl, PurlBase: purlBase,
-		CompType: comp.Type, Scope: comp.Scope, Licenses: licenses, Hashes: hashes, IsRoot: ref == rootRef,
+		CompType: comp.Type, Scope: comp.Scope, Licenses: licenses, Hashes: hashes, IsRoot: ref == rootRef, identity: xmlIdentity(&comp),
 	}}
 	for _, sub := range comp.Components {
 		out = append(out, xmlComponentEvents(sub, rootRef)...)
@@ -691,7 +802,9 @@ func parseCycloneDXJSONStream(r io.Reader, w io.Writer, opts Options) error {
 						Version:  meta.Component.Version,
 						Purl:     meta.Component.Purl,
 						PurlBase: purlBase,
+						CompType: meta.Component.Type,
 						IsRoot:   true,
+						identity: jsonIdentity(meta.Component),
 					})
 				}
 			}

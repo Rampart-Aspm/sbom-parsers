@@ -39,8 +39,11 @@ type ComponentEvent struct {
 	Version  string   `json:"version,omitempty"`
 	Purl     string   `json:"purl,omitempty"`
 	PurlBase string   `json:"purl_base,omitempty"`
-	CompType string   `json:"component_type,omitempty"`
 	Licenses []string `json:"licenses,omitempty"`
+	// CPE is the first CPE Syft lists for the package, as written. It is carried, never used for matching. Syft's
+	// package type (npm, java-archive, ...) is an ecosystem, not a CycloneDX component type, so no component_type is
+	// emitted.
+	CPE string `json:"cpe,omitempty"`
 }
 
 // EdgeEvent describes a dependency relationship.
@@ -61,6 +64,36 @@ type syftArtifact struct {
 		Value          string `json:"value"`
 		SPDXExpression string `json:"spdxExpression"`
 	} `json:"licenses"`
+	CPEs []syftCPE `json:"cpes"`
+}
+
+// syftCPE is one entry of an artifact's cpes: a string in older schemas, {"cpe": "...", "source": "..."} in newer ones.
+type syftCPE string
+
+func (c *syftCPE) UnmarshalJSON(b []byte) error {
+	var s string
+	if err := json.Unmarshal(b, &s); err == nil {
+		*c = syftCPE(strings.TrimSpace(s))
+		return nil
+	}
+	var o struct {
+		CPE string `json:"cpe"`
+	}
+	if err := json.Unmarshal(b, &o); err != nil {
+		return nil // a shape this reader does not know is no CPE, not a failed document
+	}
+	*c = syftCPE(strings.TrimSpace(o.CPE))
+	return nil
+}
+
+// firstCPE is the first CPE the artifact lists, or nothing.
+func firstCPE(cs []syftCPE) string {
+	for _, c := range cs {
+		if c != "" {
+			return string(c)
+		}
+	}
+	return ""
 }
 
 type syftRelationship struct {
@@ -174,7 +207,7 @@ func ParseSyftStream(r io.Reader, w io.Writer, _ Options) error {
 				}
 				if err := emit(ComponentEvent{
 					Type: EventComponent, Ref: ref, Name: a.Name, Version: a.Version, Purl: a.Purl, PurlBase: purlBase,
-					CompType: a.Type, Licenses: licenses,
+					Licenses: licenses, CPE: firstCPE(a.CPEs),
 				}); err != nil {
 					return err
 				}

@@ -46,6 +46,91 @@ type ComponentEvent struct {
 	Licenses []string          `json:"licenses,omitempty"`
 	Hashes   map[string]string `json:"hashes,omitempty"`
 	IsRoot   bool              `json:"is_root,omitempty"`
+	identity
+}
+
+// identity is who made a package and where it is described, as the document states it. A key the document does not
+// fill (or fills with NOASSERTION or NONE) is left out of the line: the host stores nothing rather than a guess. The
+// CPE is carried as written and is never used for matching. SPDX has no publisher field, so none is emitted.
+type identity struct {
+	CPE          string        `json:"cpe,omitempty"`
+	Supplier     string        `json:"supplier,omitempty"`
+	Authors      []string      `json:"authors,omitempty"`
+	Copyright    string        `json:"copyright,omitempty"`
+	ExternalRefs []externalRef `json:"external_refs,omitempty"`
+}
+
+// externalRef is one external reference of a package (website, distribution, or another reference that is a URL).
+type externalRef struct {
+	Type string `json:"type"`
+	URL  string `json:"url"`
+}
+
+// spdxRef is one externalRefs entry, whichever form it came from.
+type spdxRef struct{ category, refType, locator string }
+
+// spdxPackageFacts are the identity fields of an SPDX 2 package, as written.
+type spdxPackageFacts struct {
+	supplier, originator, copyright, purpose, homepage, download string
+	refs                                                         []spdxRef
+}
+
+// stated is the value, or nothing when SPDX says it does not know (NOASSERTION) or that there is none (NONE).
+func stated(v string) string {
+	v = strings.TrimSpace(v)
+	if strings.EqualFold(v, "NOASSERTION") || strings.EqualFold(v, "NONE") {
+		return ""
+	}
+	return v
+}
+
+// agentName is the name in "Organization: Acme" or "Person: Jane (jane@acme.example)", without the prefix.
+func agentName(v string) string {
+	v = stated(v)
+	for _, p := range []string{"Organization:", "Person:"} {
+		if len(v) >= len(p) && strings.EqualFold(v[:len(p)], p) {
+			return strings.TrimSpace(v[len(p):])
+		}
+	}
+	return v
+}
+
+// purposeType is the CycloneDX component type for an SPDX primaryPackagePurpose, only where the two mean the same.
+func purposeType(v string) string {
+	switch p := strings.ToUpper(strings.TrimSpace(v)); p {
+	case "APPLICATION", "FRAMEWORK", "LIBRARY", "CONTAINER", "OPERATING-SYSTEM", "DEVICE", "FIRMWARE", "FILE":
+		return strings.ToLower(p)
+	}
+	return ""
+}
+
+func isURL(v string) bool { return strings.Contains(v, "://") }
+
+// identity reads the facts of a package into the event fields, and returns the component type.
+func (f spdxPackageFacts) identity() (identity, string) {
+	id := identity{Supplier: agentName(f.supplier), Copyright: stated(f.copyright)}
+	if a := agentName(f.originator); a != "" {
+		id.Authors = []string{a}
+	}
+	if h := stated(f.homepage); isURL(h) {
+		id.ExternalRefs = append(id.ExternalRefs, externalRef{Type: "website", URL: h})
+	}
+	if d := stated(f.download); isURL(d) {
+		id.ExternalRefs = append(id.ExternalRefs, externalRef{Type: "distribution", URL: d})
+	}
+	for _, r := range f.refs {
+		t, loc := strings.TrimSpace(r.refType), strings.TrimSpace(r.locator)
+		switch lt := strings.ToLower(t); {
+		case lt == "purl" || loc == "":
+		case lt == "cpe23type" || lt == "cpe22type":
+			if id.CPE == "" && strings.EqualFold(strings.ReplaceAll(strings.TrimSpace(r.category), "_", "-"), "SECURITY") {
+				id.CPE = loc
+			}
+		case strings.HasPrefix(loc, "http://") || strings.HasPrefix(loc, "https://"):
+			id.ExternalRefs = append(id.ExternalRefs, externalRef{Type: t, URL: loc})
+		}
+	}
+	return id, purposeType(f.purpose)
 }
 
 // EdgeEvent describes a dependency graph relationship.
@@ -120,6 +205,12 @@ type rawSPDXPackage struct {
 		ReferenceType     string `json:"referenceType"`
 		ReferenceLocator  string `json:"referenceLocator"`
 	} `json:"externalRefs"`
+	Supplier              string `json:"supplier"`
+	Originator            string `json:"originator"`
+	CopyrightText         string `json:"copyrightText"`
+	PrimaryPackagePurpose string `json:"primaryPackagePurpose"`
+	Homepage              string `json:"homepage"`
+	DownloadLocation      string `json:"downloadLocation"`
 }
 
 type rawSPDXRelationship struct {
@@ -297,6 +388,13 @@ func parseSPDXJSONStream(r io.Reader, emit func(any) error, opts Options) error 
 
 		isRoot := (pkg.SPDXID == rootRef)
 
+		facts := spdxPackageFacts{supplier: pkg.Supplier, originator: pkg.Originator, copyright: pkg.CopyrightText,
+			purpose: pkg.PrimaryPackagePurpose, homepage: pkg.Homepage, download: pkg.DownloadLocation}
+		for _, ref := range pkg.ExternalRefs {
+			facts.refs = append(facts.refs, spdxRef{ref.ReferenceCategory, ref.ReferenceType, ref.ReferenceLocator})
+		}
+		id, compType := facts.identity()
+
 		_ = emit(ComponentEvent{
 			Type:     EventComponent,
 			Ref:      pkg.SPDXID,
@@ -304,9 +402,11 @@ func parseSPDXJSONStream(r io.Reader, emit func(any) error, opts Options) error 
 			Version:  pkg.VersionInfo,
 			Purl:     purl,
 			PurlBase: purlBase,
+			CompType: compType,
 			Licenses: licenses,
 			Hashes:   hashes,
 			IsRoot:   isRoot,
+			identity: id,
 		})
 
 	}
@@ -364,8 +464,8 @@ func parseSPDXTagValueStream(r io.Reader, emit func(any) error, opts Options) er
 		LicenseConcluded string
 		Purl             string
 		PurlBase         string
-		CPE              string
 		Hashes           map[string]string
+		facts            spdxPackageFacts
 	}
 
 	var (
@@ -396,6 +496,13 @@ func parseSPDXTagValueStream(r io.Reader, emit func(any) error, opts Options) er
 
 		tag := strings.TrimSpace(parts[0])
 		val := strings.TrimSpace(parts[1])
+		// A value in <text>...</text> can run over several lines; its lines are not tags.
+		if strings.HasPrefix(val, "<text>") {
+			for !strings.Contains(val, "</text>") && scanner.Scan() {
+				val += "\n" + scanner.Text()
+			}
+			val = strings.TrimSpace(strings.TrimSuffix(strings.TrimPrefix(strings.TrimSpace(val), "<text>"), "</text>"))
+		}
 
 		switch tag {
 		case "SPDXVersion":
@@ -442,14 +549,35 @@ func parseSPDXTagValueStream(r io.Reader, emit func(any) error, opts Options) er
 			if current != nil {
 				fields := strings.Fields(val)
 				if len(fields) >= 3 {
-					refType := strings.ToLower(fields[1])
-					refLoc := fields[2]
-					if refType == "purl" {
-						current.Purl = refLoc
-					} else if strings.HasPrefix(refType, "cpe") {
-						current.CPE = refLoc
+					if strings.EqualFold(fields[1], "purl") {
+						current.Purl = fields[2]
 					}
+					current.facts.refs = append(current.facts.refs, spdxRef{fields[0], fields[1], fields[2]})
 				}
+			}
+		case "PackageSupplier":
+			if current != nil {
+				current.facts.supplier = val
+			}
+		case "PackageOriginator":
+			if current != nil {
+				current.facts.originator = val
+			}
+		case "PackageCopyrightText":
+			if current != nil {
+				current.facts.copyright = val
+			}
+		case "PrimaryPackagePurpose":
+			if current != nil {
+				current.facts.purpose = val
+			}
+		case "PackageHomePage":
+			if current != nil {
+				current.facts.homepage = val
+			}
+		case "PackageDownloadLocation":
+			if current != nil {
+				current.facts.download = val
 			}
 		case "Relationship":
 			fields := strings.Fields(val)
@@ -518,6 +646,7 @@ func parseSPDXTagValueStream(r io.Reader, emit func(any) error, opts Options) er
 			licenses = append(licenses, pkg.LicenseConcluded)
 		}
 
+		id, compType := pkg.facts.identity()
 		_ = emit(ComponentEvent{
 			Type:     EventComponent,
 			Ref:      pkg.SPDXID,
@@ -525,9 +654,11 @@ func parseSPDXTagValueStream(r io.Reader, emit func(any) error, opts Options) er
 			Version:  pkg.Version,
 			Purl:     pkg.Purl,
 			PurlBase: pkg.PurlBase,
+			CompType: compType,
 			Licenses: licenses,
 			Hashes:   pkg.Hashes,
 			IsRoot:   pkg.SPDXID == rootRef,
+			identity: id,
 		})
 
 	}
